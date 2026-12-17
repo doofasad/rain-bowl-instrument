@@ -1,0 +1,610 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+<title>Rain bowl</title>
+<link rel="icon" href="data:,">
+<style>
+  * { box-sizing: border-box; -webkit-tap-highlight-color: transparent; }
+  html, body { height: 100%; }
+  body {
+    margin: 0; overflow: hidden; background: #101613; color: #e9e4d4;
+    font-family: ui-rounded, "Trebuchet MS", system-ui, sans-serif;
+    -webkit-touch-callout: none; user-select: none; -webkit-user-select: none;
+  }
+  #app { position: fixed; inset: 0; height: 100dvh; overflow: hidden; }
+  canvas#stage { position: absolute; inset: 0; width: 100%; height: 100%; display: block; touch-action: none; }
+  .mute {
+    position: absolute; right: 16px; top: max(14px, env(safe-area-inset-top));
+    min-width: 52px; min-height: 44px; padding: 8px 13px;
+    border-radius: 999px; border: 1px solid rgba(233,228,212,.28);
+    background: rgba(12,18,15,.42); color: #e9e4d4; font: inherit; font-size: 13px;
+    letter-spacing: .06em; opacity: .65;
+  }
+  .mute:active { opacity: 1; }
+  .hint {
+    position: absolute; left: 18px; bottom: max(20px, env(safe-area-inset-bottom));
+    max-width: 44%; font-size: 14px; line-height: 1.5; letter-spacing: .03em;
+    transform: rotate(-1.4deg); pointer-events: none; text-shadow: 0 1px 8px rgba(0,0,0,.7);
+  }
+  #hint-always { display: block; opacity: .78; transition: opacity .8s ease; }
+  #hint-after { position: absolute; left: 0; bottom: 0; width: max-content; opacity: 0; transition: opacity 1.1s ease; font-size: 12.5px; }
+  #hint-after span { display: block; opacity: .62; }
+  body.awake #hint-always { opacity: 0; }
+  body.awake #hint-after { opacity: 1; }
+  @media (prefers-reduced-motion: reduce) {
+    #hint-always, #hint-after { transition: none; }
+  }
+</style>
+</head>
+<body>
+<main id="app">
+  <canvas id="stage" aria-label="Rain bowl. Tap the water to wake it. Drag round the rim to play notes, tap inside for droplets, hold with two fingers for low rain."></canvas>
+  <button id="muteBtn" class="mute" type="button" aria-pressed="false">quiet</button>
+  <div class="hint" aria-hidden="true">
+    <span id="hint-always">tap the water</span>
+    <span id="hint-after"><span>drag round the rim</span><span>two fingers — low rain</span></span>
+  </div>
+</main>
+<script>
+(() => {
+  "use strict";
+  const canvas = document.getElementById("stage");
+  const ctx = canvas.getContext("2d", { alpha: false });
+  const muteBtn = document.getElementById("muteBtn");
+  const reduced = matchMedia("(prefers-reduced-motion: reduce)").matches;
+
+  // Live test hook (invisible). Shape is part of the brief.
+  window.__bowlState = { audioState: "not-started", notesPlayed: 0, lastFreq: 0, rainGain: 0 };
+  const S = window.__bowlState;
+
+  // ---------- geometry / layout ----------
+  let W = 0, H = 0, cx = 0, cy = 0, R = 100, dpr = 1, perfLevel = 0;
+  let staticLayer = null;
+  const clamp = (v, a, b) => v < a ? a : (v > b ? b : v);
+  const lerp = (a, b, t) => a + (b - a) * t;
+
+  function mulberry(seed) {
+    let t = seed >>> 0;
+    return () => { t += 0x6D2B79F5; let r = Math.imul(t ^ (t >>> 15), 1 | t); r ^= r + Math.imul(r ^ (r >>> 7), 61 | r); return ((r ^ (r >>> 14)) >>> 0) / 4294967296; };
+  }
+  const rng = mulberry(20261217);
+  const bgSpeckles = [], rimSpeckles = [];
+  for (let i = 0; i < 520; i++) bgSpeckles.push({ x: rng(), y: rng(), r: rng() * 1.2 + .3, a: rng() * .05 + .008 });
+  for (let i = 0; i < 170; i++) rimSpeckles.push({ ang: rng() * Math.PI * 2, rad: .84 + rng() * .16, r: rng() * 1.1 + .3, a: rng() * .07 + .02 });
+
+  function layout() {
+    W = innerWidth; H = innerHeight;
+    const small = Math.min(W, H) < 700;
+    cx = W * (small ? 0.57 : 0.56);
+    cy = H * (small ? 0.585 : 0.545);
+    R = Math.max(70, Math.min(W * 0.415, (W - cx) * 0.93, (H - cy) * 0.78, cx * 0.95));
+    const cap = perfLevel === 0 ? (small ? 1.75 : 2) : (perfLevel === 1 ? 1.35 : 1);
+    dpr = Math.min(devicePixelRatio || 1, cap);
+    canvas.width = Math.round(W * dpr); canvas.height = Math.round(H * dpr);
+    buildStatic();
+  }
+
+  function ellipsePath(c, x, y, rx, ry, rot, a0, a1) {
+    c.beginPath(); c.ellipse(x, y, rx, ry, rot || 0, a0 === undefined ? 0 : a0, a1 === undefined ? Math.PI * 2 : a1);
+  }
+
+  function buildStatic() {
+    staticLayer = document.createElement("canvas");
+    staticLayer.width = canvas.width; staticLayer.height = canvas.height;
+    const c = staticLayer.getContext("2d");
+    c.setTransform(dpr, 0, 0, dpr, 0, 0);
+
+    // deep wet-stone ground
+    const g = c.createLinearGradient(0, 0, W * .7, H);
+    g.addColorStop(0, "#18211c"); g.addColorStop(.55, "#111714"); g.addColorStop(1, "#0a0f0d");
+    c.fillStyle = g; c.fillRect(0, 0, W, H);
+
+    // generated grain over the ground
+    c.fillStyle = "#dfe8da";
+    for (const s of bgSpeckles) { c.globalAlpha = s.a; c.beginPath(); c.arc(s.x * W, s.y * H, s.r, 0, 6.2832); c.fill(); }
+    c.globalAlpha = 1;
+
+    // ground contact shadow
+    c.save(); c.translate(cx + R * .06, cy + R * .99); c.scale(1, .3);
+    const sh = c.createRadialGradient(0, 0, R * .2, 0, 0, R * 1.12);
+    sh.addColorStop(0, "rgba(0,0,0,.55)"); sh.addColorStop(1, "rgba(0,0,0,0)");
+    c.fillStyle = sh; c.beginPath(); c.arc(0, 0, R * 1.12, 0, 6.2832); c.fill(); c.restore();
+
+    // outer stone body
+    ellipsePath(c, cx, cy, R, R * .94);
+    const body = c.createRadialGradient(cx - R * .35, cy - R * .42, R * .1, cx, cy, R * 1.15);
+    body.addColorStop(0, "#5d6d62"); body.addColorStop(.55, "#3d4a42"); body.addColorStop(1, "#242f28");
+    c.fillStyle = body; c.fill();
+
+    // rim band (annulus between outer edge and water), missing one chipped segment
+    const chipA0 = -1.10, chipA1 = -.70;
+    c.beginPath(); c.ellipse(cx, cy, R * .965, R * .907, 0, chipA1, chipA0 + Math.PI * 2);
+    const rimG = c.createLinearGradient(cx - R, cy - R, cx + R, cy + R);
+    rimG.addColorStop(0, "#6d7d6f"); rimG.addColorStop(.5, "#526255"); rimG.addColorStop(1, "#39463e");
+    c.strokeStyle = rimG; c.lineWidth = R * .13; c.stroke();
+    c.beginPath(); c.ellipse(cx, cy, R * .90, R * .846, 0, chipA1, chipA0 + Math.PI * 2);
+    c.strokeStyle = "rgba(225,238,222,.20)"; c.lineWidth = R * .035; c.stroke();
+
+    // rim grain
+    c.fillStyle = "#e6eee0";
+    for (const s of rimSpeckles) {
+      const x = cx + Math.cos(s.ang) * R * s.rad, y = cy + Math.sin(s.ang) * R * s.rad * .94;
+      c.globalAlpha = s.a; c.beginPath(); c.arc(x, y, s.r, 0, 6.2832); c.fill();
+    }
+    c.globalAlpha = 1;
+
+    // still water base (dynamic sheen is drawn over this)
+    ellipsePath(c, cx, cy, R * .80, R * .752);
+    const wat = c.createRadialGradient(cx - R * .18, cy - R * .22, R * .08, cx, cy, R * .95);
+    wat.addColorStop(0, "#46594c"); wat.addColorStop(.6, "#2a3a32"); wat.addColorStop(1, "#18231d");
+    c.fillStyle = wat; c.fill();
+    ellipsePath(c, cx, cy, R * .80, R * .752);
+    c.strokeStyle = "rgba(0,0,0,.45)"; c.lineWidth = 2; c.stroke();
+
+    // centre stone the pulse rings out of
+    ellipsePath(c, cx, cy, R * .095, R * .082);
+    const peb = c.createRadialGradient(cx - R * .04, cy - R * .045, 2, cx, cy, R * .13);
+    peb.addColorStop(0, "#5a685e"); peb.addColorStop(1, "#2e3a34");
+    c.fillStyle = peb; c.fill();
+
+    drawCrack(c);
+    drawChip(c);
+
+    // vignette
+    const v = c.createRadialGradient(W * .5, H * .46, Math.min(W, H) * .35, W * .5, H * .5, Math.max(W, H) * .85);
+    v.addColorStop(0, "rgba(0,0,0,0)"); v.addColorStop(1, "rgba(0,0,0,.26)");
+    c.fillStyle = v; c.fillRect(0, 0, W, H);
+  }
+
+  // ---------- helpers for bowl coords ----------
+  function bowlPoint(x, y) {
+    const dx = x - cx, dy = (y - cy) / .94;
+    const dist = Math.hypot(dx, dy);
+    return { dx, dy, dist, rNorm: dist / R, ang: Math.atan2(dy, dx) };
+  }
+  // zones clockwise from the top, 10 zones = 2 octaves of D major pentatonic
+  const SEMIS = [0, 2, 4, 7, 9, 12, 14, 16, 19, 21];
+  const BASE = 146.832; // D3
+  const ZONE_COLOURS = ["#e8b26a", "#d98c5f", "#c97b7b", "#a89bc0", "#7fb3a3"];
+  function zoneOf(ang) {
+    let a = (ang + Math.PI / 2) % (Math.PI * 2); if (a < 0) a += Math.PI * 2;
+    return Math.floor(a / ((Math.PI * 2) / 10)) % 10;
+  }
+  function freqOfZone(z) { return BASE * Math.pow(2, SEMIS[z] / 12); }
+
+  // ---------- audio ----------
+  let actx = null, master = null, bus = null, noiseBuf = null;
+  let rainGainNode = null, rainFilter = null, lowGainNode = null, lowOscGain = null;
+  let awake = false, muted = false;
+  const voices = [];
+  let notesPlayed = 0;
+
+  function makeNoiseBuffer(seconds) {
+    const len = Math.floor(actx.sampleRate * seconds);
+    const buf = actx.createBuffer(1, len, actx.sampleRate);
+    const d = buf.getChannelData(0);
+    let last = 0;
+    for (let i = 0; i < len; i++) { const w = Math.random() * 2 - 1; last = (last + .02 * w) / 1.02; d[i] = (w * .7 + last * 3.2) * .8; }
+    return buf;
+  }
+  function makeImpulse(seconds, decay) {
+    const len = Math.floor(actx.sampleRate * seconds);
+    const buf = actx.createBuffer(2, len, actx.sampleRate);
+    for (let ch = 0; ch < 2; ch++) {
+      const d = buf.getChannelData(ch);
+      for (let i = 0; i < len; i++) d[i] = (Math.random() * 2 - 1) * Math.pow(1 - i / len, decay);
+    }
+    return buf;
+  }
+
+  function initAudio() {
+    if (actx) return;
+    const AC = window.AudioContext || window.webkitAudioContext;
+    actx = new AC({ latencyHint: "interactive" });
+    const comp = actx.createDynamicsCompressor();
+    comp.threshold.value = -20; comp.knee.value = 18; comp.ratio.value = 8;
+    comp.attack.value = .003; comp.release.value = .24;
+    comp.connect(actx.destination);
+    master = actx.createGain(); master.gain.value = muted ? 0 : .9; master.connect(comp);
+
+    bus = actx.createGain(); bus.gain.value = 1;
+    const dry = actx.createGain(); dry.gain.value = .85; bus.connect(dry); dry.connect(master);
+    const verb = actx.createConvolver(); verb.buffer = makeImpulse(2.8, 2.6);
+    const wet = actx.createGain(); wet.gain.value = .5;
+    bus.connect(verb); verb.connect(wet); wet.connect(master);
+
+    noiseBuf = makeNoiseBuffer(2);
+
+    // rain loop (gain follows pointer speed; silent at rest)
+    const rainSrc = actx.createBufferSource(); rainSrc.buffer = noiseBuf; rainSrc.loop = true;
+    rainFilter = actx.createBiquadFilter(); rainFilter.type = "bandpass"; rainFilter.frequency.value = 900; rainFilter.Q.value = .7;
+    rainGainNode = actx.createGain(); rainGainNode.gain.value = 0;
+    rainSrc.connect(rainFilter); rainFilter.connect(rainGainNode); rainGainNode.connect(bus);
+    rainSrc.start();
+
+    // two-finger low wash chain (silent until swell)
+    const lowSrc = actx.createBufferSource(); lowSrc.buffer = noiseBuf; lowSrc.loop = true; lowSrc.playbackRate.value = .5;
+    const lowF = actx.createBiquadFilter(); lowF.type = "lowpass"; lowF.frequency.value = 190;
+    lowGainNode = actx.createGain(); lowGainNode.gain.value = 0;
+    const lfoGain = actx.createGain(); lfoGain.gain.value = .82;
+    const lfo = actx.createOscillator(); lfo.type = "sine"; lfo.frequency.value = .11;
+    const lfoDepth = actx.createGain(); lfoDepth.gain.value = .16;
+    lfo.connect(lfoDepth); lfoDepth.connect(lfoGain.gain);
+    lowSrc.connect(lowF); lowF.connect(lowGainNode); lowGainNode.connect(lfoGain); lfoGain.connect(bus);
+    lowSrc.start(); lfo.start();
+    const lowOsc = actx.createOscillator(); lowOsc.type = "sine"; lowOsc.frequency.value = 52;
+    lowOscGain = actx.createGain(); lowOscGain.gain.value = 0;
+    lowOsc.connect(lowOscGain); lowOscGain.connect(bus); lowOsc.start();
+  }
+
+  function stealVoice(now) {
+    while (voices.length >= 12) {
+      const v = voices.shift(); if (!v) break;
+      try {
+        v.gain.gain.cancelScheduledValues(now);
+        v.gain.gain.setTargetAtTime(0.0001, now, .015);
+        for (const o of v.oscs) { try { o.stop(now + .09); } catch (e) {} }
+      } catch (e) {}
+    }
+  }
+
+  function playBowl(freq, vel, brightness) {
+    if (!actx) return;
+    const now = actx.currentTime;
+    stealVoice(now);
+    const out = actx.createGain(); out.gain.value = 1;
+    const f = actx.createBiquadFilter(); f.type = "lowpass";
+    f.frequency.value = 700 + brightness * 3600; f.Q.value = .4;
+    f.connect(out);
+    if (actx.createStereoPanner) {
+      const pan = actx.createStereoPanner();
+      pan.pan.value = clamp((lastTouchX - cx) / (R * 2), -.5, .5);
+      out.connect(pan); pan.connect(bus);
+    } else { out.connect(bus); }
+    const partials = [[1, 1, 4.6], [2.01, .5, 2.8], [2.99, .3, 1.9], [4.16, .16, 1.1], [5.43, .07, .55]];
+    const oscs = [];
+    const dur = 4.6;
+    for (let i = 0; i < partials.length; i++) {
+      const [ratio, amp, dec] = partials[i];
+      const fr = freq * ratio; if (fr > 9000) continue;
+      const hi = i === 0 ? 1 : (.3 + .7 * brightness) * (i === 1 ? 1 : .8);
+      const o = actx.createOscillator(); o.type = "sine";
+      o.frequency.value = fr; o.detune.value = (Math.random() * 4 - 2);
+      const g = actx.createGain(); const peak = Math.max(.0002, amp * hi * vel * .34);
+      const t = now + i * .004;
+      g.gain.setValueAtTime(.0001, t);
+      g.gain.exponentialRampToValueAtTime(peak, t + .012);
+      g.gain.exponentialRampToValueAtTime(.0001, t + dec * (0.75 + brightness * .3));
+      o.connect(g); g.connect(f); o.start(t); o.stop(t + dec + .15); oscs.push(o);
+    }
+    // mallet tick
+    const ms = actx.createBufferSource(); ms.buffer = noiseBuf;
+    const mf = actx.createBiquadFilter(); mf.type = "bandpass"; mf.frequency.value = clamp(freq * 5, 800, 6000); mf.Q.value = 1.2;
+    const mg = actx.createGain();
+    mg.gain.setValueAtTime(.10 * vel, now); mg.gain.exponentialRampToValueAtTime(.0001, now + .07);
+    ms.connect(mf); mf.connect(mg); mg.connect(f); ms.start(now, Math.random() * 1.5, .1);
+    voices.push({ gain: out, oscs, end: now + dur });
+    S.lastFreq = freq; notesPlayed++; S.notesPlayed = notesPlayed;
+  }
+
+  function playDrop(freq, vel) {
+    if (!actx) return;
+    const now = actx.currentTime;
+    stealVoice(now);
+    const out = actx.createGain(); out.gain.value = 1; out.connect(bus);
+    const car = actx.createOscillator(); car.type = "sine";
+    car.frequency.setValueAtTime(freq * 1.03, now);
+    car.frequency.exponentialRampToValueAtTime(freq * .93, now + .14);
+    const mod = actx.createOscillator(); mod.type = "sine"; mod.frequency.value = freq * 2.01;
+    const modG = actx.createGain();
+    modG.gain.setValueAtTime(freq * .9 * vel, now);
+    modG.gain.exponentialRampToValueAtTime(.0001, now + .18);
+    mod.connect(modG); modG.connect(car.frequency);
+    const g = actx.createGain();
+    g.gain.setValueAtTime(.0001, now);
+    g.gain.exponentialRampToValueAtTime(.3 * vel, now + .008);
+    g.gain.exponentialRampToValueAtTime(.0001, now + 1.5);
+    car.connect(g); g.connect(out);
+    car.start(now); car.stop(now + 1.6); mod.start(now); mod.stop(now + .3);
+    voices.push({ gain: out, oscs: [car, mod], end: now + 1.6 });
+    S.lastFreq = freq; notesPlayed++; S.notesPlayed = notesPlayed;
+  }
+
+  function setLowWash(on) {
+    if (!actx || !lowGainNode) return;
+    const t = actx.currentTime;
+    lowGainNode.gain.setTargetAtTime(on ? .5 : 0, t, on ? .4 : .5);
+    lowOscGain.gain.setTargetAtTime(on ? .12 : 0, t, on ? .4 : .5);
+  }
+
+  // ---------- visual state ----------
+  const ripples = [], trail = [], streaks = [];
+  let lastTouchX = cx, lastTouchY = cy;
+  let glowX = cx, glowY = cy, glowA = 0, rimGlow = { ang: 0, t0: -9, col: "#e8b26a" };
+  let rainLevel = 0, rainTarget = 0, lastMoveAt = 0, speedSmooth = 0;
+  const caps = () => perfLevel === 0 ? { rip: 36, rain: 90, trail: 80 } : (perfLevel === 1 ? { rip: 22, rain: 45, trail: 48 } : { rip: 12, rain: 22, trail: 26 });
+
+  function spawnRipple(x, y, strength) {
+    const bp = bowlPoint(x, y);
+    if (bp.rNorm > .78) { const sc = .78 / bp.rNorm; x = cx + bp.dx * sc; y = cy + (y - cy) * sc; }
+    const c = caps(); if (ripples.length >= c.rip) ripples.shift();
+    ripples.push({ x, y, t0: performance.now(), strength: clamp(strength, .25, 1) });
+  }
+  function spawnStreaks(n) {
+    const c = caps();
+    for (let i = 0; i < n && streaks.length < c.rain; i++) {
+      streaks.push({ x: cx - R * (1.25 - Math.random() * 2.4), y: cy - R * (1.15 - Math.random() * .9), v: 260 + Math.random() * 320, len: 9 + Math.random() * 14 });
+    }
+  }
+
+  // ---------- interaction ----------
+  const pointers = new Map();
+  let primaryZone = -1, lastRippleX = 1e9, lastRippleY = 1e9, primaryId = null;
+
+  function wake(x, y) {
+    initAudio();
+    if (actx.state === "suspended") actx.resume();
+    awake = true; document.body.classList.add("awake");
+    lastTouchX = x; lastTouchY = y;
+    const z = zoneOf(Math.atan2((y - cy) / .94, x - cx));
+    playBowl(freqOfZone(7), .7, .45);
+    rimGlow = { ang: Math.atan2((y - cy) / .94, x - cx), t0: performance.now(), col: ZONE_COLOURS[7 % 5] };
+    spawnRipple(x, y, .9);
+    setTimeout(() => { if (actx && actx.state === "running") playDrop(freqOfZone(2) * 2, .4); }, 190);
+    primaryZone = z;
+  }
+
+  canvas.addEventListener("pointerdown", (e) => {
+    e.preventDefault();
+    const p = bowlPoint(e.clientX, e.clientY);
+    lastTouchX = e.clientX; lastTouchY = e.clientY;
+    if (!awake) {
+      if (p.rNorm > 1.08) return; // still asleep outside the water
+      canvas.setPointerCapture(e.pointerId);
+      pointers.set(e.pointerId, { x: e.clientX, y: e.clientY, t: performance.now() });
+      primaryId = e.pointerId;
+      wake(e.clientX, e.clientY);
+      return;
+    }
+    if (actx && actx.state === "suspended") actx.resume();
+    try { canvas.setPointerCapture(e.pointerId); } catch (err) {}
+    pointers.set(e.pointerId, { x: e.clientX, y: e.clientY, t: performance.now(), lx: e.clientX, ly: e.clientY, lt: performance.now() });
+    if (pointers.size >= 2) { setLowWash(true); rainTarget = .05; return; }
+    primaryId = e.pointerId;
+    glowX = e.clientX; glowY = e.clientY; glowA = 1;
+    if (p.rNorm < 1.2) spawnRipple(e.clientX, e.clientY, .8);
+    lastRippleX = e.clientX; lastRippleY = e.clientY;
+    if (p.rNorm < .80) {
+      // droplet: pitch left-to-right across the water, freed a little by depth
+      const across = clamp((e.clientX - (cx - R)) / (2 * R), 0, 1);
+      const depthBoost = clamp((p.rNorm - .2) / .6, 0, 1) * 2;
+      const semiIdx = clamp(Math.round(across * 9 + depthBoost * 1.5), 0, SEMIS.length - 1);
+      const f = freqOfZone(semiIdx) * 2;
+      playDrop(f, .75);
+      rimGlow = { ang: p.ang, t0: performance.now(), col: ZONE_COLOURS[semiIdx % 5] };
+    } else if (p.rNorm <= 1.2) {
+      const z = zoneOf(p.ang); primaryZone = z;
+      const bright = clamp((p.rNorm - .35) / .75, 0, 1);
+      playBowl(freqOfZone(z), .45, bright);
+      rimGlow = { ang: p.ang, t0: performance.now(), col: ZONE_COLOURS[z % 5] };
+    }
+  }, { passive: false });
+
+  canvas.addEventListener("pointermove", (e) => {
+    const rec = pointers.get(e.pointerId); if (!rec) return;
+    const now = performance.now();
+    const dt = Math.max(1, now - rec.lt);
+    const inst = Math.hypot(e.clientX - rec.lx, e.clientY - rec.ly) / dt * 1000;
+    speedSmooth = speedSmooth * .6 + inst * .4;
+    rec.x = e.clientX; rec.y = e.clientY; rec.lx = e.clientX; rec.ly = e.clientY; rec.lt = now;
+    lastTouchX = e.clientX; lastTouchY = e.clientY; lastMoveAt = now;
+    if (!awake) return;
+    const p = bowlPoint(e.clientX, e.clientY);
+    trail.push({ x: e.clientX, y: e.clientY, t0: now });
+    const c = caps(); while (trail.length > c.trail) trail.shift();
+    if (Math.hypot(e.clientX - lastRippleX, e.clientY - lastRippleY) > 20 && p.rNorm < 1.25) {
+      spawnRipple(e.clientX, e.clientY, clamp(.3 + speedSmooth / 1600, .3, 1));
+      lastRippleX = e.clientX; lastRippleY = e.clientY;
+    }
+    glowX = lerp(glowX, e.clientX, .35); glowY = lerp(glowY, e.clientY, .35); glowA = 1;
+    if (pointers.size < 2) {
+      rainTarget = clamp((speedSmooth - 60) / 950, 0, 1) * .2;
+      if (rainFilter) rainFilter.frequency.setTargetAtTime(480 + clamp(p.rNorm, 0, 1.2) * 1300 + speedSmooth * .25, actx.currentTime, .06);
+      if (p.rNorm >= .5 && p.rNorm <= 1.25) {
+        const z = zoneOf(p.ang);
+        if (z !== primaryZone) {
+          primaryZone = z;
+          const bright = clamp((p.rNorm - .35) / .75, 0, 1);
+          playBowl(freqOfZone(z), clamp(.35 + speedSmooth / 1500, .35, .95), bright);
+          rimGlow = { ang: p.ang, t0: now, col: ZONE_COLOURS[z % 5] };
+        }
+      }
+      if (speedSmooth > 220) spawnStreaks(speedSmooth > 700 ? 2 : 1);
+    }
+  });
+
+  function endPointer(e) {
+    const had = pointers.delete(e.pointerId);
+    if (!had) return;
+    if (pointers.size < 2) setLowWash(false);
+    if (pointers.size === 0) { primaryId = null; primaryZone = -1; rainTarget = 0; }
+    else if (e.pointerId === primaryId) {
+      const nxt = pointers.values().next().value; primaryId = [...pointers.keys()][0];
+      if (nxt) { const p = bowlPoint(nxt.x, nxt.y); primaryZone = zoneOf(p.ang); }
+    }
+  }
+  canvas.addEventListener("pointerup", endPointer);
+  canvas.addEventListener("pointercancel", endPointer);
+  canvas.addEventListener("contextmenu", (e) => e.preventDefault());
+
+  muteBtn.addEventListener("click", () => {
+    muted = !muted;
+    muteBtn.textContent = muted ? "sound" : "quiet";
+    muteBtn.setAttribute("aria-pressed", String(muted));
+    if (actx && master) master.gain.setTargetAtTime(muted ? 0 : .9, actx.currentTime, .04);
+  });
+
+  document.addEventListener("visibilitychange", () => {
+    if (!actx || !awake) return;
+    if (document.hidden) {
+      rainTarget = 0; pointers.clear(); setLowWash(false);
+      if (actx.state === "running") actx.suspend();
+    } else if (actx.state === "suspended") {
+      actx.resume().catch(() => {});
+    }
+  });
+
+  // ---------- drawing ----------
+  function drawChip(c) {
+    // the missing rim segment, upper right: a dark notch bitten out of the band,
+    // its jagged inner edge catching the light. The rim strokes already stop short.
+    const a0 = -1.10, a1 = -.70;
+    c.beginPath();
+    for (let i = 0; i <= 8; i++) {
+      const a = a0 + (a1 - a0) * (i / 8);
+      const x = cx + Math.cos(a) * R * 1.03, y = cy + Math.sin(a) * R * 1.03 * .94;
+      if (i === 0) c.moveTo(x, y); else c.lineTo(x, y);
+    }
+    const jag = [[1, .98], [.83, .945], [.66, .975], [.48, .935], [.31, .965], [.15, .95], [0, .97]];
+    for (const [f, rr] of jag) {
+      const a = a1 + (a0 - a1) * f;
+      c.lineTo(cx + Math.cos(a) * R * rr, cy + Math.sin(a) * R * rr * .94);
+    }
+    c.closePath();
+    c.fillStyle = "#121814"; c.fill();
+    c.beginPath();
+    jag.forEach(([f, rr], i) => {
+      const a = a1 + (a0 - a1) * f;
+      const x = cx + Math.cos(a) * R * rr, y = cy + Math.sin(a) * R * rr * .94;
+      if (i === 0) c.moveTo(x, y); else c.lineTo(x, y);
+    });
+    c.strokeStyle = "rgba(232,240,226,.30)"; c.lineWidth = 1.1; c.stroke();
+  }
+      function drawCrack(c) {
+    // hairline crack running from the rim inward, lower left; near-straight
+    const pts = [[1.01, 3.620], [.975, 3.631], [.940, 3.627], [.905, 3.638], [.870, 3.634], [.835, 3.643], [.805, 3.640]];
+    c.beginPath();
+    pts.forEach(([r, a], i) => {
+      const x = cx + Math.cos(a) * R * r, y = cy + Math.sin(a) * R * r * .94;
+      if (i === 0) c.moveTo(x, y); else c.lineTo(x, y);
+    });
+    c.strokeStyle = "rgba(8,12,10,.6)"; c.lineWidth = 1.2; c.stroke();
+  }
+    
+  let frameEMA = 16, frameCount = 0, lastFrameAt = performance.now();
+  function animate(now) {
+    requestAnimationFrame(animate);
+    const ft = now - lastFrameAt; lastFrameAt = now;
+    if (ft > 0 && ft < 200) frameEMA = frameEMA * .95 + ft * .05;
+    frameCount++;
+    if (frameCount > 90 && frameCount % 45 === 0 && perfLevel < 2 && frameEMA > 27) {
+      perfLevel++; layout(); // lower pixelRatio + tighter caps instead of stutter
+    }
+
+    ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
+    if (staticLayer) ctx.drawImage(staticLayer, 0, 0, W, H);
+
+    // moving water sheen
+    ctx.save();
+    ellipsePath(ctx, cx, cy, R * .80, R * .752); ctx.clip();
+    const wg = ctx.createRadialGradient(
+      cx - R * .25 + (glowX - cx) * .18, cy - R * .3 + (glowY - cy) * .18, R * .05,
+      cx, cy, R * 1.02);
+    wg.addColorStop(0, "rgba(190,214,200," + (.07 + glowA * .07) + ")");
+    wg.addColorStop(.55, "rgba(24,36,31,.18)");
+    wg.addColorStop(1, "rgba(8,12,10,.34)");
+    ctx.fillStyle = wg; ctx.fillRect(cx - R, cy - R, R * 2, R * 2);
+
+    // specular streak, drifting a little
+    const drift = reduced ? 0 : Math.sin(now * .00022) * R * .03;
+    ctx.save(); ctx.translate(cx - R * .30 + drift, cy - R * .34); ctx.rotate(-.5);
+    for (let i = 0; i < 3; i++) {
+      ctx.strokeStyle = "rgba(235,244,228," + (.052 - i * .015) + ")";
+      ctx.lineWidth = R * (.030 - i * .007); ctx.lineCap = "round";
+      ctx.beginPath(); ctx.moveTo(-R * .16, 0); ctx.lineTo(R * .13, 0); ctx.stroke();
+    }
+    ctx.restore();
+
+    // ripples
+    const life = reduced ? 2600 : 1800;
+    for (let i = ripples.length - 1; i >= 0; i--) {
+      const r = ripples[i], age = (now - r.t0) / life;
+      if (age >= 1) { ripples.splice(i, 1); continue; }
+      const rad = (reduced ? .12 + age * .3 : .05 + age * .62) * R * r.strength + 4;
+      for (let k = 0; k < 3; k++) {
+        const rr = rad * (1 - k * .22); if (rr <= 0) continue;
+        ctx.strokeStyle = "rgba(226,238,226," + ((1 - age) * .34 * (1 - k * .3) * r.strength) + ")";
+        ctx.lineWidth = 1.4 - k * .3;
+        ctx.beginPath(); ctx.ellipse(r.x, r.y, rr, rr * .82, 0, 0, 6.2832); ctx.stroke();
+      }
+    }
+    ctx.restore();
+
+    // rain streaks over the bowl
+    ctx.strokeStyle = "rgba(205,224,214,.4)"; ctx.lineWidth = 1.1; ctx.lineCap = "round";
+    for (let i = streaks.length - 1; i >= 0; i--) {
+      const s = streaks[i];
+      s.y += s.v * .016; s.x -= s.v * .008;
+      if (s.y > cy + R * .4) {
+        if (Math.random() < .25) spawnRipple(clamp(s.x, cx - R * .7, cx + R * .7), clamp(s.y - R * .2, cy - R * .6, cy + R * .6), .35);
+        streaks.splice(i, 1); continue;
+      }
+      ctx.beginPath(); ctx.moveTo(s.x, s.y); ctx.lineTo(s.x - s.len * .28, s.y - s.len); ctx.stroke();
+    }
+    if (pointers.size >= 2) spawnStreaks(perfLevel === 2 ? 0 : 1);
+
+    // touch trail
+    for (let i = trail.length - 1; i >= 0; i--) {
+      const age = (now - trail[i].t0) / 700;
+      if (age >= 1) { trail.splice(i, 1); continue; }
+      ctx.fillStyle = "rgba(240,230,205," + ((1 - age) * .25) + ")";
+      ctx.beginPath(); ctx.arc(trail[i].x, trail[i].y, 2 + age * 3.5, 0, 6.2832); ctx.fill();
+    }
+
+    // rim glow at the last-played zone
+    const gAge = (now - rimGlow.t0) / 900;
+    if (awake && gAge < 1) {
+      ctx.save(); ctx.globalCompositeOperation = "lighter";
+      ctx.strokeStyle = rimGlow.col; ctx.globalAlpha = (1 - gAge) * .17 * (perfLevel === 2 ? .6 : 1);
+      ctx.lineWidth = R * .045; ctx.lineCap = "round";
+      ctx.beginPath(); ctx.ellipse(cx, cy, R * .965, R * .907, 0, rimGlow.ang - .19, rimGlow.ang + .19); ctx.stroke();
+      ctx.restore();
+    }
+
+    // waking pulse, centre only, before the first touch
+    if (!awake) {
+      const ph = (now % 2600) / 2600;
+      const pr = (reduced ? R * .18 : R * (.06 + ph * .5));
+      ctx.strokeStyle = "rgba(232,238,220," + ((1 - ph) * .32) + ")";
+      ctx.lineWidth = 1.6;
+      ctx.beginPath(); ctx.ellipse(cx, cy, pr, pr * .94, 0, 0, 6.2832); ctx.stroke();
+      ctx.beginPath(); ctx.ellipse(cx, cy, pr * .55, pr * .52, 0, 0, 6.2832); ctx.stroke();
+    }
+
+    // rain gain follows smoothed speed, decays when the finger rests/lifts
+    if (now - lastMoveAt > 160) rainTarget = pointers.size && pointers.size < 2 ? rainTarget * .96 : 0;
+    rainLevel += (rainTarget - rainLevel) * .1;
+    if (actx && rainGainNode) {
+      rainGainNode.gain.setTargetAtTime(rainLevel * (muted ? 0 : 1), actx.currentTime, .07);
+      S.rainGain = rainGainNode.gain.value;
+    }
+    S.audioState = actx ? actx.state : "not-started";
+    glowA *= .985;
+    // prune finished voices occasionally
+    if (frameCount % 60 === 0 && actx) {
+      const t = actx.currentTime;
+      for (let i = voices.length - 1; i >= 0; i--) if (voices[i].end < t) voices.splice(i, 1);
+    }
+  }
+
+  addEventListener("resize", layout);
+  addEventListener("orientationchange", () => setTimeout(layout, 60));
+  layout();
+  if (reduced) { /* pulse stays a fade, ripples expand less: handled in animate */ }
+  requestAnimationFrame(animate);
+})();
+</script>
+</body>
+</html>
